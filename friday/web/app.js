@@ -10,6 +10,7 @@ const state = {
   draftStatusFilter: "",
   draftChannelFilter: "",
   draftCityFilter: "",
+  crmStageFilter: "",
   presets: [],
   signalsCatalog: [],
   companiesCache: [],
@@ -145,6 +146,7 @@ function switchTab(tabName) {
     s.classList.toggle("active", s.id === `tab-${tabName}`);
   });
   if (tabName === "workspace") refreshWorkspaceTables();
+  if (tabName === "crm") loadCrm();
   if (tabName === "drafts") loadDrafts();
   if (tabName === "signals") loadSignals();
 }
@@ -888,6 +890,8 @@ async function loadSummary() {
 
   $("badge-companies").textContent = compTotal;
   $("badge-drafts").textContent = draftTotal;
+  const crmBadge = $("badge-crm");
+  if (crmBadge) crmBadge.textContent = data.summary.crm_active || 0;
 
   $("kpi-companies").textContent = compTotal;
   $("kpi-prospects").textContent = data.summary.prospects_total || 0;
@@ -997,6 +1001,13 @@ function populateDraftCityDropdown() {
   }
   sel.innerHTML = opts.join("");
   sel.value = cur;
+
+  const crmSel = $("flt-crm-city");
+  if (crmSel) {
+    const crmCur = crmSel.value;
+    crmSel.innerHTML = opts.join("");
+    crmSel.value = crmCur;
+  }
 }
 
 function populateConfigForm(cfg, skills) {
@@ -1117,6 +1128,10 @@ const FALLBACK_SIGNAL_LABELS_RU = {
   YANDEX_PAGE2_RANK: "Топ-20 Яндекса (резерв роста)",
   YANDEX_DIRECT_ACTIVE: "Активна реклама Яндекс.Директ",
   VK_PIXEL_ACTIVE: "Пиксель VK Рекламы",
+  LANDING_PAGE: "Сайт — одностраничный лендинг",
+  STALE_SITE: "Сайт давно не обновлялся",
+  BROKEN_LINKS: "Битые ссылки на сайте",
+  BROKEN_LINKS_MANY: "Много битых ссылок",
   NO_ONLINE_CAPTURE: "Нет форм захвата на сайте",
   NO_YANDEX_METRIKA: "Нет счётчика Яндекс.Метрики",
   NO_MESSENGER_WIDGET: "Нет виджетов мессенджеров",
@@ -1240,6 +1255,7 @@ async function loadCompanies() {
                 Подготовить предложение
               </button>
               ${siteHref ? `<button type="button" class="ghost-btn sm" data-audit-company="${esc(c.id)}" data-audit-url="${esc(siteHref)}" data-audit-name="${esc(c.name)}" title="Проверить сайт и найти ЛПР">Аудит</button>` : ""}
+              <button type="button" class="ghost-btn sm" data-take-work-company="${esc(c.id)}" title="Взять организацию в работу и добавить в CRM">В работу</button>
               <button type="button" class="ghost-btn sm danger-text" data-del-company="${esc(c.id)}" title="Удалить из базы">×</button>
             </div>
           </td>
@@ -1250,6 +1266,21 @@ async function loadCompanies() {
 
   tbody.querySelectorAll("[data-prepare-company]").forEach((btn) => {
     btn.addEventListener("click", () => prepareProposalFor({ company_id: btn.dataset.prepareCompany }, btn));
+  });
+
+  tbody.querySelectorAll("[data-take-work-company]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await api("/api/crm/take", { method: "POST", body: JSON.stringify({ company_id: btn.dataset.takeWorkCompany }) });
+        toast("Организация взята в работу — добавлена в CRM");
+        await loadSummary();
+        await loadCompanies();
+      } catch (e) {
+        toast(`Не удалось взять в работу: ${e.message}`, true);
+        btn.disabled = false;
+      }
+    });
   });
 
   tbody.querySelectorAll("[data-audit-company]").forEach((btn) => {
@@ -1315,6 +1346,10 @@ async function loadProspects() {
       if (p.phone) channels.push(`<a class="cell-link phone-link" href="tel:${esc(p.phone)}">${esc(p.phone)}</a>`);
 
       const sc = Number(p.score || 0);
+      const inCrm = ["draft_ready", "in_work", "contacted", "contacted_manually", "replied", "meeting", "won"].includes(p.status);
+      const crmAction = inCrm
+        ? `<span class="stage-tag stage-${esc(p.status)}">${esc(crmStageLabel(p.status))}</span>`
+        : `<button type="button" class="secondary-btn sm" data-take-work="${esc(p.id)}" title="Взять в работу и добавить в CRM">В работу</button>`;
       return `
         <tr>
           <td>
@@ -1329,9 +1364,12 @@ async function loadProspects() {
           <td><div class="links-row">${channels.join("") || `<span class="cell-sub">—</span>`}</div></td>
           <td><span class="score-pill ${sc >= 65 ? "high" : ""}">${sc}</span></td>
           <td class="col-actions">
-            <button type="button" class="secondary-btn sm" data-prepare-prospect="${esc(p.id)}">
-              Подготовить предложение
-            </button>
+            <div class="actions-col">
+              ${crmAction}
+              <button type="button" class="secondary-btn sm" data-prepare-prospect="${esc(p.id)}">
+                Подготовить предложение
+              </button>
+            </div>
           </td>
         </tr>
       `;
@@ -1340,6 +1378,213 @@ async function loadProspects() {
 
   tbody.querySelectorAll("[data-prepare-prospect]").forEach((btn) => {
     btn.addEventListener("click", () => prepareProposalFor({ prospect_id: btn.dataset.prepareProspect }, btn));
+  });
+  tbody.querySelectorAll("[data-take-work]").forEach((btn) => {
+    btn.addEventListener("click", () => takeIntoWork(btn.dataset.takeWork, btn));
+  });
+}
+
+function crmStageLabel(status) {
+  const map = {
+    draft_ready: "Предложение готово",
+    in_work: "В работе",
+    contacted: "Связались",
+    contacted_manually: "Отправлено",
+    replied: "Ответил",
+    meeting: "Встреча",
+    won: "Клиент",
+    lost: "Отказ",
+    archived: "Архив",
+  };
+  return map[status] || status;
+}
+
+async function takeIntoWork(prospectId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/crm/take", { method: "POST", body: JSON.stringify({ prospect_id: prospectId }) });
+    toast("Взято в работу — контакт добавлен в CRM");
+    await loadSummary();
+    await loadProspects();
+    await loadCompanies();
+  } catch (err) {
+    toast(`Не удалось взять в работу: ${err.message}`, true);
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ── CRM: только взятые в работу и на связи ── */
+async function loadCrm() {
+  const stage = state.crmStageFilter || "";
+  const city = ($("flt-crm-city")?.value || "").trim();
+  const params = new URLSearchParams({ limit: "500" });
+  if (stage) params.set("stage", stage);
+  if (city) params.set("city", city);
+
+  let data;
+  try {
+    data = await api(`/api/crm?${params.toString()}`);
+  } catch (err) {
+    toast(`Не удалось загрузить CRM: ${err.message}`, true);
+    return;
+  }
+  const rows = data.items || [];
+
+  const kpis = $("crm-kpis");
+  if (kpis) {
+    const stages = data.stages || [];
+    kpis.innerHTML = stages
+      .filter((s) => s.count > 0)
+      .map((s) => `<span class="crm-kpi stage-tag stage-${esc(s.status)}">${esc(s.label)}: ${s.count}</span>`)
+      .join("") || `<span class="cell-sub">Пока никого нет в работе</span>`;
+  }
+
+  const tbody = $("crm-tbody");
+  const emptyMsg = $("crm-empty");
+  if (!rows.length) {
+    tbody.innerHTML = "";
+    if (emptyMsg) emptyMsg.classList.remove("hidden");
+    return;
+  }
+  if (emptyMsg) emptyMsg.classList.add("hidden");
+
+  tbody.innerHTML = rows
+    .map((p) => {
+      const channels = [];
+      if (p.email) channels.push(`<a class="cell-link" href="mailto:${esc(p.email)}">${esc(p.email)}</a>`);
+      if (p.telegram) {
+        const tgHref = p.telegram.startsWith("http") ? p.telegram : `https://t.me/${p.telegram.replace(/^@/, "")}`;
+        channels.push(`<a class="cell-link" href="${esc(tgHref)}" target="_blank" rel="noopener">TG ↗</a>`);
+      }
+      if (p.whatsapp) channels.push(`<a class="cell-link" href="${esc(p.whatsapp)}" target="_blank" rel="noopener">WA ↗</a>`);
+      if (p.phone) channels.push(`<a class="cell-link phone-link" href="tel:${esc(p.phone)}">${esc(p.phone)}</a>`);
+
+      const stagePills = [
+        ["draft_ready", "Предложение готово"],
+        ["in_work", "В работу"],
+        ["contacted", "Связались"],
+        ["contacted_manually", "Отправлено"],
+        ["replied", "Ответил"],
+        ["meeting", "Встреча"],
+        ["won", "Клиент"],
+        ["lost", "Отказ"],
+        ["archived", "Архив"],
+      ]
+        .filter(([st]) => st !== p.status)
+        .map(
+          ([st, lbl]) =>
+            `<button type="button" class="stage-move-btn" data-crm-stage="${st}" data-crm-id="${esc(p.id)}" title="Перевести: ${esc(lbl)}">${esc(lbl)}</button>`,
+        )
+        .join("");
+
+      const lastTouch = p.last_contact_at ? esc(p.last_contact_at.slice(0, 16).replace("T", " ")) : "—";
+      const followup = p.next_followup_at
+        ? `<input type="date" class="crm-followup" value="${esc(p.next_followup_at.slice(0, 10))}" data-crm-id="${esc(p.id)}" title="Следующий шаг" />`
+        : `<input type="date" class="crm-followup" value="" data-crm-id="${esc(p.id)}" placeholder="След. шаг" title="Следующий шаг" />`;
+
+      return `
+        <tr>
+          <td>
+            <div class="cell-primary">${esc(p.full_name)}</div>
+            <div class="cell-sub">${esc(p.title || "Руководитель")}</div>
+          </td>
+          <td>
+            <div class="cell-primary">${esc(p.company_name || p.company || "—")}</div>
+            <div class="cell-sub">${esc(p.company_city || p.city || "")}</div>
+          </td>
+          <td>
+            <div class="crm-stage-wrap">
+              <span class="stage-tag stage-${esc(p.status)}">${esc(p.stage_label || crmStageLabel(p.status))}</span>
+              <details class="crm-stage-details">
+                <summary>этап ▾</summary>
+                <div class="stage-menu">${stagePills}</div>
+              </details>
+            </div>
+          </td>
+          <td><div class="links-row">${channels.join("") || `<span class="cell-sub">—</span>`}</div></td>
+          <td>
+            <div class="cell-sub">Касание: ${lastTouch}</div>
+            <div class="crm-followup-wrap">${followup}</div>
+          </td>
+          <td>
+            <textarea class="crm-notes" rows="2" data-crm-id="${esc(p.id)}"
+              placeholder="Заметки: о чём договорились, что важно">${esc(p.crm_notes || "")}</textarea>
+            <button type="button" class="ghost-btn sm" data-crm-save-notes="${esc(p.id)}">Сохранить</button>
+          </td>
+          <td class="col-actions">
+            <div class="actions-col">
+              <button type="button" class="secondary-btn sm" data-crm-contacted="${esc(p.id)}" title="Фиксирует дату касания и переводит на «Связались»">Связались</button>
+              ${p.drafts_count ? `<span class="cell-sub">Предложений: ${p.drafts_count}</span>` : ""}
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-crm-stage]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/crm/${encodeURIComponent(btn.dataset.crmId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ status: btn.dataset.crmStage }),
+        });
+        toast(`Этап обновлён: ${crmStageLabel(btn.dataset.crmStage)}`);
+        await Promise.all([loadCrm(), loadSummary()]);
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
+  });
+
+  tbody.querySelectorAll("[data-crm-contacted]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/crm/${encodeURIComponent(btn.dataset.crmContacted)}/contacted`, { method: "POST" });
+        toast("Отмечено: связались");
+        await Promise.all([loadCrm(), loadSummary()]);
+      } catch (e) {
+        toast(e.message, true);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  tbody.querySelectorAll("[data-crm-save-notes]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.dataset.crmSaveNotes;
+      const noteEl = tbody.querySelector(`textarea.crm-notes[data-crm-id="${pid}"]`);
+      if (!noteEl) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/crm/${encodeURIComponent(pid)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ crm_notes: noteEl.value }),
+        });
+        toast("Заметка сохранена");
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  tbody.querySelectorAll(".crm-followup").forEach((inp) => {
+    inp.addEventListener("change", async () => {
+      const pid = inp.dataset.crmId;
+      if (!inp.value) return;
+      try {
+        await api(`/api/crm/${encodeURIComponent(pid)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ next_followup_at: inp.value }),
+        });
+        toast("Следующий шаг сохранён");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    });
   });
 }
 
@@ -2159,6 +2404,17 @@ function bindEvents() {
     state.draftCityFilter = e.target.value;
     loadDrafts();
   });
+
+  document.querySelectorAll("#crm-stage-pills .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#crm-stage-pills .seg-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.crmStageFilter = b.dataset.stage || "";
+      loadCrm();
+    });
+  });
+
+  $("flt-crm-city").addEventListener("change", () => loadCrm());
 
   $("btn-save-rule-only")?.addEventListener("click", async () => {
     const inp = $("inp-global-author-rule");

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>F.R.I.D.A.Y.</title>
-  <link rel="stylesheet" href="/static/app.css?v=11" />
+  <link rel="stylesheet" href="/static/app.css?v=12" />
 </head>
 <body>
   <header class="topbar">
@@ -22,6 +22,9 @@
         <button type="button" class="nav-btn active" data-tab="project">Проект</button>
         <button type="button" class="nav-btn" data-tab="workspace">
           Поиск и база <span class="nav-badge" id="badge-companies">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="crm">
+          CRM <span class="nav-badge" id="badge-crm">0</span>
         </button>
         <button type="button" class="nav-btn" data-tab="drafts">
           Предложения <span class="nav-badge" id="badge-drafts">0</span>
@@ -327,6 +330,55 @@
       </div>
     </section>
 
+    <!-- РАЗДЕЛ 2.5: CRM -->
+    <section id="tab-crm" class="view">
+      <div class="surface">
+        <div class="surface-head">
+          <div>
+            <h2>CRM — в работе и на связи</h2>
+            <p class="cell-sub">Только те, кого взяли в работу или с кем уже коммуницируем. Этап двигается вручную: взял в работу → связались → ответил → встреча → клиент.</p>
+          </div>
+          <div class="crm-kpis" id="crm-kpis"></div>
+        </div>
+
+        <div class="subview-bar">
+          <div class="segmented" id="crm-stage-pills">
+            <button type="button" class="seg-btn active" data-stage="">Все в работе</button>
+            <button type="button" class="seg-btn" data-stage="draft_ready">Предложено</button>
+            <button type="button" class="seg-btn" data-stage="in_work">В работе</button>
+            <button type="button" class="seg-btn" data-stage="contacted">Связались</button>
+            <button type="button" class="seg-btn" data-stage="contacted_manually">Отправлено</button>
+            <button type="button" class="seg-btn" data-stage="replied">Ответил</button>
+            <button type="button" class="seg-btn" data-stage="meeting">Встреча</button>
+            <button type="button" class="seg-btn" data-stage="won">Клиент</button>
+          </div>
+          <select id="flt-crm-city" class="compact-select">
+            <option value="">Все города</option>
+          </select>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Контакт</th>
+                <th>Организация и город</th>
+                <th>Этап</th>
+                <th>Каналы связи</th>
+                <th>Касание / след. шаг</th>
+                <th>Заметки</th>
+                <th class="col-actions">Действия</th>
+              </tr>
+            </thead>
+            <tbody id="crm-tbody"></tbody>
+          </table>
+        </div>
+        <p id="crm-empty" class="cell-sub hidden" style="padding: 12px 16px;">
+          В CRM пока пусто. Взять в работу можно из «Поиск и база» кнопкой «В работу» — карточка появится здесь.
+        </p>
+      </div>
+    </section>
+
     <!-- РАЗДЕЛ 3: ПРЕДЛОЖЕНИЯ -->
     <section id="tab-drafts" class="view">
       <div class="surface">
@@ -401,6 +453,6 @@
   </main>
 
   <div id="toast" class="toast hidden" role="status"></div>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

@@ -439,6 +439,36 @@ async def compose_autonomous_harvey_draft(
             f"Разобрал {dom}{cms_tail}: у практики серьёзная фактура, но ключевые специализации{focus_clause} не разведены в отдельные посадочные разделы, поэтому предметные запросы {clients_word} {in_city} в Яндексе уходят конкурентам.",
             f"Посмотрел структуру {dom}{cms_tail}: направления собраны общим списком без страниц под конкретные категории дел{focus_clause}, из-за чего сайт теряет львиную долю целевой поисковой выдачи {in_city}.",
         ]
+    elif "BROKEN_LINKS_MANY" in by_code or "BROKEN_LINKS" in by_code:
+        code_hit = "BROKEN_LINKS_MANY" if "BROKEN_LINKS_MANY" in by_code else "BROKEN_LINKS"
+        sig_used = signal_label_ru(code_hit)
+        broken_detail = (by_code[code_hit].get("value_text") or "").strip()
+        diag_variants = [
+            f"Проверил {dom or q_cname}: {broken_detail or 'внутренние разделы ведут в ошибку 404'}. "
+            f"Для практики{focus_clause} это прямой сигнал: часть предметного спроса {clients_word} {in_city} "
+            "сейчас упирается в битые страницы вместо живых посадочных.",
+            f"Разобрал {dom or q_cname}: сайт с битыми ссылками на разделы{focus_clause}. "
+            f"Пока часть страниц {in_city} отдаёт ошибку, предметный спрос {clients_word} забирают практики с целой структурой.",
+        ]
+    elif "LANDING_PAGE" in by_code and dom:
+        sig_used = signal_label_ru("LANDING_PAGE")
+        cms_tail = f" (сборка на {cms_label})" if cms_label else ""
+        diag_variants = [
+            f"Посмотрел {dom}{cms_tail}: сайт собран как одностраничный лендинг без отдельных посадочных под специализации{focus_clause}, "
+            f"поэтому предметные запросы {clients_word} {in_city} в Яндексе уходят практикам с развёрнутой структурой.",
+            f"Изучил {dom}{cms_tail}: вся практика{focus_clause} умещена в одну страницу без разделов под конкретные категории дел, "
+            f"из-за чего сайт не забирает узкую коммерческую выдачу {in_city}.",
+        ]
+    elif "STALE_SITE" in by_code and dom:
+        sig_used = signal_label_ru("STALE_SITE")
+        stale_detail = (by_code["STALE_SITE"].get("value_text") or "").strip()
+        diag_variants = [
+            f"Посмотрел {dom}: {stale_detail or 'сайтом давно не занимались'}. "
+            f"Для практики{focus_clause} это видно и клиентам, и поиску: предметный спрос {clients_word} {in_city} "
+            "сейчас забирают практики с живым и обновляемым сайтом.",
+            f"Разобрал {dom}: контент на сайте устарел, свежих обновлений нет. "
+            f"Пока сайт выглядит заброшенным, доверие к практике{focus_clause} и её видимость в выдаче {in_city} проседают.",
+        ]
     elif ("NO_ONLINE_CAPTURE" in by_code or "NO_MESSENGER_WIDGET" in by_code) and dom:
         code_hit = "NO_MESSENGER_WIDGET" if "NO_MESSENGER_WIDGET" in by_code else "NO_ONLINE_CAPTURE"
         sig_used = signal_label_ru(code_hit)

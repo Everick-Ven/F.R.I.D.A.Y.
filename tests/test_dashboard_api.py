@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from fastapi.testclient import TestClient
 
+import asyncio
+
 from friday.dashboard import create_app
 
 
@@ -461,3 +463,208 @@ def test_discover_job_succeeds_even_when_external_tls_is_blocked(
         assert len(prospects) == 2
 
 
+
+
+def test_crm_tab_take_patch_contacted_and_active_only(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """CRM-вкладка: только взятые в работу / с кем коммуницируем, этапы и заметки."""
+    monkeypatch.setattr("friday.trainer.LOCAL_CONFIG_PATH", tmp_path / "friday.local.yaml")
+    monkeypatch.setattr("friday.trainer.SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr("friday.dashboard.SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        "friday.config.find_config_file",
+        lambda explicit_path=None: (
+            Path(explicit_path)
+            if explicit_path
+            else (
+                tmp_path / "friday.local.yaml"
+                if (tmp_path / "friday.local.yaml").exists()
+                else Path(__file__).resolve().parent.parent / "friday.yaml"
+            )
+        ),
+    )
+
+    app = create_app(db_path=str(tmp_path / "crm_test.db"))
+    with TestClient(app) as client:
+        batch = client.post(
+            "/api/import/live-batch",
+            json={
+                "items": [
+                    {
+                        "name": "Коллегия адвокатов «Дельта»",
+                        "website": "https://delta-test.ru",
+                        "city": "Ростов-на-Дону",
+                        "industry": "Адвокатские бюро",
+                        "contact_fio": "Дельцов Аркадий Петрович",
+                        "contact_title": "Управляющий партнёр",
+                        "source": "yandex_maps",
+                        "external_id": "crm:1",
+                    },
+                    {
+                        "name": "Бюро «Омега Лигал»",
+                        "website": "https://omega-test.ru",
+                        "city": "Москва",
+                        "industry": "Адвокатские бюро",
+                        "contact_fio": "Омегов Игнат Валерьевич",
+                        "contact_title": "Партнёр",
+                        "source": "yandex_maps",
+                        "external_id": "crm:2",
+                    },
+                ]
+            },
+        )
+        assert batch.status_code == 200
+        prospects = client.get("/api/prospects").json()["items"]
+        assert len(prospects) == 2
+        # Сопоставляем контакты компаниям по названию организации, а не по порядку выдачи
+        p1 = [p for p in prospects if "Дельта" in (p.get("company") or "")][0]
+        p2 = [p for p in prospects if "Омега" in (p.get("company") or "")][0]
+
+        # 1. Изначально CRM пуста: никто не взят в работу
+        crm = client.get("/api/crm").json()
+        assert crm["total"] == 0
+        assert client.get("/api/summary").json()["summary"]["crm_active"] == 0
+
+        # 2. Взять первого в работу
+        r = client.post("/api/crm/take", json={"prospect_id": p1["id"]})
+        assert r.status_code == 200
+        assert r.json()["prospect"]["status"] == "in_work"
+
+        crm = client.get("/api/crm").json()
+        assert crm["total"] == 1
+        assert crm["items"][0]["id"] == p1["id"]
+        assert crm["items"][0]["stage_label"] == "В работе"
+
+        # 3. Повторный take не меняет этап (идемпотентно)
+        r2 = client.post("/api/crm/take", json={"prospect_id": p1["id"]})
+        assert r2.json()["prospect"]["status"] == "in_work"
+
+        # 4. Этапы: связались → ответил → встреча
+        r3 = client.post(f"/api/crm/{p1['id']}/contacted")
+        assert r3.status_code == 200
+        assert r3.json()["prospect"]["status"] == "contacted"
+        assert r3.json()["prospect"]["last_contact_at"]
+
+        r4 = client.patch(f"/api/crm/{p1['id']}", json={"status": "replied", "crm_notes": "Просил материалы по SEO"})
+        assert r4.status_code == 200
+
+        r5 = client.patch(f"/api/crm/{p1['id']}", json={"next_followup_at": "2026-11-20"})
+        assert r5.status_code == 200
+
+        crm = client.get("/api/crm").json()
+        row = crm["items"][0]
+        assert row["status"] == "replied"
+        assert "материалы" in row["crm_notes"]
+        assert row["next_followup_at"].startswith("2026-11-20")
+
+        # 5. Фильтр по этапу
+        crm_replied = client.get("/api/crm?stage=replied").json()
+        assert crm_replied["total"] == 1
+        crm_won = client.get("/api/crm?stage=won").json()
+        assert crm_won["total"] == 0
+
+        # 6. Новый контакт без взятия в работу в CRM не появляется
+        crm2 = client.get("/api/crm").json()
+        ids = [i["id"] for i in crm2["items"]]
+        assert p2["id"] not in ids
+
+        # 7. Взять организацию целиком (company_id) — через её ЛПР
+        companies = client.get("/api/companies").json()["items"]
+        omega = [c for c in companies if "Омега" in c["name"]][0]
+        r6 = client.post("/api/crm/take", json={"company_id": omega["id"]})
+        assert r6.status_code == 200
+        assert r6.json()["prospect"]["status"] == "in_work"
+
+        # 8. Недопустимый этап отклоняется
+        r7 = client.patch(f"/api/crm/{p1['id']}", json={"status": "bogus_stage"})
+        assert r7.status_code == 400
+
+        # 9. Сводка CRM-этапов в /api/crm
+        stages = {s["status"]: s["count"] for s in client.get("/api/crm").json()["stages"]}
+        assert stages["in_work"] == 1
+        assert stages["replied"] == 1
+
+
+def test_draft_approval_and_sending_move_crm_stage(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Одобрение/отправка предложения автоматически двигают этап в CRM."""
+    from friday.dashboard import create_app as _ca  # noqa: F401  (уверенная загрузка маршрутов)
+
+    monkeypatch.setattr("friday.trainer.LOCAL_CONFIG_PATH", tmp_path / "friday.local.yaml")
+    monkeypatch.setattr("friday.trainer.SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr("friday.dashboard.SKILLS_DIR", tmp_path / "skills")
+    monkeypatch.setattr(
+        "friday.config.find_config_file",
+        lambda explicit_path=None: (
+            Path(explicit_path)
+            if explicit_path
+            else (
+                tmp_path / "friday.local.yaml"
+                if (tmp_path / "friday.local.yaml").exists()
+                else Path(__file__).resolve().parent.parent / "friday.yaml"
+            )
+        ),
+    )
+
+    app = create_app(db_path=str(tmp_path / "crm_drafts.db"))
+    with TestClient(app) as client:
+        batch = client.post(
+            "/api/import/live-batch",
+            json={
+                "items": [
+                    {
+                        "name": "Бюро «Зета Консалт»",
+                        "website": "https://zeta-test.ru",
+                        "city": "Санкт-Петербург",
+                        "industry": "Адвокатские бюро",
+                        "contact_fio": "Зеткин Родион Маркович",
+                        "contact_title": "Управляющий партнёр",
+                        "source": "yandex_maps",
+                        "external_id": "crm:3",
+                    }
+                ]
+            },
+        )
+        assert batch.status_code == 200
+        prospects = client.get("/api/prospects").json()["items"]
+        pid = prospects[0]["id"]
+
+        # Создаём черновик напрямую через StateManager приложения
+        sm = app.state.sm
+        assert sm is not None
+
+        async def _mk_draft():
+            from friday.models.draft import Draft
+
+            d = Draft(
+                prospect_id=pid,
+                channel="email",
+                subject="Предложение по развитию практики",
+                body="Здравствуйте. Разбор выдачи Яндекса по вашим практикам показал резерв роста.",
+                status="pending_review",
+            )
+            return await sm.upsert_draft(d)
+
+        draft_id = asyncio.run(_mk_draft())
+
+        # Одобрение черновика берёт контакт в работу
+        r = client.patch(f"/api/drafts/{draft_id}", json={"status": "approved"})
+        assert r.status_code == 200
+        crm = client.get("/api/crm").json()
+        assert crm["total"] == 1
+        assert crm["items"][0]["status"] == "in_work"
+
+        # Отметка «отправлено вручную» → этап «Отправлено» + дата касания
+        r2 = client.patch(f"/api/drafts/{draft_id}", json={"status": "sent_manually"})
+        assert r2.status_code == 200
+        crm = client.get("/api/crm").json()
+        assert crm["items"][0]["status"] == "contacted_manually"
+        assert crm["items"][0]["last_contact_at"]
+
+        # Этап в списке stage-фильтров
+        crm_sent = client.get("/api/crm?stage=contacted_manually").json()
+        assert crm_sent["total"] == 1

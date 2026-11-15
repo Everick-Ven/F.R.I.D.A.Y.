@@ -34,6 +34,24 @@ def _utcnow_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+# ── CRM-этапы: только те, кого взяли в работу или с кем коммуницируем ──
+CRM_STAGES: dict[str, str] = {
+    "new": "Новый",
+    "draft_ready": "Предложение готово",
+    "in_work": "В работе",
+    "contacted": "Связались",
+    "contacted_manually": "Отправлено",
+    "replied": "Ответил",
+    "meeting": "Встреча / переговоры",
+    "won": "Клиент",
+    "lost": "Отказ",
+    "archived": "Архив",
+}
+CRM_ACTIVE_STATUSES: frozenset[str] = frozenset(
+    {"draft_ready", "in_work", "contacted", "contacted_manually", "replied", "meeting", "won"}
+)
+
+
 MIGRATIONS: list[str] = [
     """
     CREATE TABLE IF NOT EXISTS companies (
@@ -265,6 +283,22 @@ class StateManager:
                     await db.executescript(script)
                     await db.execute(f"PRAGMA user_version = {target}")
                     await db.commit()
+            await self._ensure_prospect_crm_columns(db)
+
+    @staticmethod
+    async def _ensure_prospect_crm_columns(db) -> None:
+        """Добавляет CRM-колонки в prospects для уже существующих баз (идемпотентно)."""
+        async with db.execute("PRAGMA table_info(prospects)") as cur:
+            cols = {r[1] for r in await cur.fetchall()}
+        wanted = {
+            "last_contact_at": "TEXT DEFAULT ''",
+            "next_followup_at": "TEXT DEFAULT ''",
+            "crm_notes": "TEXT DEFAULT ''",
+        }
+        for col, ddl in wanted.items():
+            if col not in cols:
+                await db.execute(f"ALTER TABLE prospects ADD COLUMN {col} {ddl}")
+        await db.commit()
 
     # ── Settings ──
 
@@ -629,7 +663,8 @@ class StateManager:
         if not existing:
             return
         merged_subs = list(dict.fromkeys([*existing.subcategories, *(subcategories or [])]))
-        merged_stack = list(dict.fromkeys([*existing.tech_stack, *(tech_stack or [])]))
+        # Реальная CMS одна: при новом аудите заменяем стек, а не накапливаем все когда-то совпавшие платформы
+        merged_stack = list(dict.fromkeys(tech_stack or [])) if tech_stack else list(existing.tech_stack)
         merged_sigs = list(dict.fromkeys([*existing.signals, *(signals or [])]))
         now = _utcnow_str()
         async with self._connect() as db:
@@ -813,8 +848,9 @@ class StateManager:
                         title, role_kind, registry_id,
                         email, email_source, phone, telegram, whatsapp, tenchat, vk,
                         company, industry, city, source, source_url, status, score,
-                        personalization_notes, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        personalization_notes, last_contact_at, next_followup_at, crm_notes,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -840,6 +876,9 @@ class StateManager:
                         prospect.status or "new",
                         int(prospect.score or 0),
                         prospect.personalization_notes.strip(),
+                        (prospect.last_contact_at or "").strip(),
+                        (prospect.next_followup_at or "").strip(),
+                        (prospect.crm_notes or "").strip(),
                         now,
                         now,
                     ),
@@ -978,6 +1017,113 @@ class StateManager:
                 (status, now, prospect_id),
             )
             await db.commit()
+
+    # ── CRM: только взятые в работу / с кем коммуницируем ──
+
+    async def get_crm_prospects(
+        self,
+        *,
+        stage: str | None = None,
+        city: str | None = None,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Контакты в активной работе: draft_ready / in_work / contacted / replied / meeting / won."""
+        active_list = sorted(CRM_ACTIVE_STATUSES)
+        placeholders = ", ".join("?" for _ in active_list)
+        where = [f"p.status IN ({placeholders})"]
+        params: list = list(active_list)
+        if stage and stage.strip():
+            where = ["p.status = ?"]
+            params = [stage.strip()]
+        sql = """
+            SELECT p.*, c.name AS company_name, c.domain, c.website, c.city AS company_city,
+                   c.industry AS company_industry, c.address AS company_address,
+                   (SELECT COUNT(*) FROM drafts d WHERE d.prospect_id = p.id) AS drafts_count,
+                   (SELECT d.status FROM drafts d WHERE d.prospect_id = p.id ORDER BY d.updated_at DESC LIMIT 1) AS last_draft_status
+            FROM prospects p
+            LEFT JOIN companies c ON c.id = p.company_id
+            WHERE """ + " AND ".join(where) + """
+            ORDER BY p.updated_at DESC
+        """
+        async with self._connect() as db:
+            async with db.execute(sql, tuple(params)) as cur:
+                rows = [dict(r) for r in await cur.fetchall()]
+        if city and city.strip():
+            rows = [
+                r for r in rows
+                if self._matches_city(city, r.get("city") or "", r.get("company_city") or "", r.get("company_address") or "")
+            ]
+        for r in rows:
+            r["stage_label"] = CRM_STAGES.get(r.get("status", ""), r.get("status", ""))
+            r["full_name"] = " ".join(
+                x.strip() for x in (r.get("last_name", ""), r.get("first_name", ""), r.get("middle_name", "")) if x and x.strip()
+            ) or (r.get("title") or "Руководитель")
+        return rows[:limit]
+
+    async def set_prospect_crm(
+        self,
+        prospect_id: str,
+        *,
+        status: str | None = None,
+        crm_notes: str | None = None,
+        next_followup_at: str | None = None,
+        last_contact_at: str | None = None,
+    ) -> bool:
+        if status is not None and status not in CRM_STAGES:
+            raise ValueError(f"Недопустимый этап CRM: {status}")
+        sets, params = [], []
+        now = _utcnow_str()
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if crm_notes is not None:
+            sets.append("crm_notes = ?")
+            params.append(crm_notes.strip()[:2000])
+        if next_followup_at is not None:
+            sets.append("next_followup_at = ?")
+            params.append(next_followup_at.strip()[:32])
+        if last_contact_at is not None:
+            sets.append("last_contact_at = ?")
+            params.append(last_contact_at.strip()[:32])
+        if not sets:
+            return False
+        sets.append("updated_at = ?")
+        params.append(now)
+        params.append(prospect_id)
+        async with self._connect() as db:
+            cur = await db.execute(
+                f"UPDATE prospects SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def take_prospect_into_work(self, prospect_id: str) -> Prospect | None:
+        """Взять контакт в работу (new → in_work). Если уже в CRM — вернуть как есть."""
+        prospect = await self.get_prospect(prospect_id)
+        if not prospect:
+            return None
+        if prospect.status in CRM_ACTIVE_STATUSES:
+            return prospect
+        await self.set_prospect_crm(prospect_id, status="in_work")
+        return await self.get_prospect(prospect_id)
+
+    async def take_company_into_work(self, company_id: str) -> Prospect | None:
+        """Взять организацию в работу через её основного ЛПР."""
+        prospect = await self.ensure_company_prospect(company_id)
+        if not prospect:
+            return None
+        return await self.take_prospect_into_work(prospect.id)
+
+    async def mark_prospect_contacted(self, prospect_id: str) -> Prospect | None:
+        """Пометить контакт как связанный: last_contact_at = сейчас, этап contacted."""
+        prospect = await self.get_prospect(prospect_id)
+        if not prospect:
+            return None
+        now = _utcnow_str()
+        next_status = "contacted" if prospect.status in ("new", "draft_ready", "in_work") else prospect.status
+        await self.set_prospect_crm(prospect_id, status=next_status, last_contact_at=now)
+        return await self.get_prospect(prospect_id)
 
     # ── Drafts ──
 
@@ -1123,13 +1269,23 @@ class StateManager:
                 "UPDATE drafts SET status = ?, updated_at = ? WHERE id = ?",
                 (status, now, draft_id),
             )
+            if status == "approved":
+                # Одобренное предложение автоматически берёт контакт в работу (если ещё новый)
+                await db.execute(
+                    """
+                    UPDATE prospects SET status = 'in_work', updated_at = ?
+                    WHERE id = (SELECT prospect_id FROM drafts WHERE id = ?) AND status = 'new'
+                    """,
+                    (now, draft_id),
+                )
             if status == "sent_manually":
                 await db.execute(
                     """
-                    UPDATE prospects SET status = 'contacted_manually', updated_at = ?
+                    UPDATE prospects
+                    SET status = 'contacted_manually', last_contact_at = ?, updated_at = ?
                     WHERE id = (SELECT prospect_id FROM drafts WHERE id = ?)
                     """,
-                    (now, draft_id),
+                    (now, now, draft_id),
                 )
             await db.commit()
             return cur.rowcount > 0
@@ -1363,11 +1519,16 @@ class StateManager:
             async with db.execute("SELECT kind, COUNT(*) AS cnt FROM agent_tasks WHERE status = 'pending' GROUP BY kind") as cur:
                 tasks_by_kind = {r["kind"]: r["cnt"] for r in await cur.fetchall()}
 
+        crm_active = sum(prospects_by_status.get(s, 0) for s in CRM_ACTIVE_STATUSES)
+        crm_by_stage = {s: prospects_by_status.get(s, 0) for s in CRM_ACTIVE_STATUSES}
+
         return {
             "companies_total": companies_total,
             "unprofiled_companies": unprofiled,
             "prospects_by_status": prospects_by_status,
             "prospects_total": sum(prospects_by_status.values()),
+            "crm_active": crm_active,
+            "crm_by_stage": crm_by_stage,
             "drafts_by_status": drafts_by_status,
             "drafts_total": sum(drafts_by_status.values()),
             "signals_by_status": signals_by_status,

@@ -55,7 +55,7 @@ from friday.models.prospect import COMPANY_CONTACT_SOURCE, Prospect
 from friday.paths import SKILLS_DIR
 from friday.pipeline import bootstrap_state, seed_sample_for_active_niche
 from friday.signals import category_label_ru, signal_label_ru
-from friday.state import StateManager
+from friday.state import CRM_ACTIVE_STATUSES, CRM_STAGES, StateManager
 from friday.trainer import (
     NICHE_TEMPLATES_RU,
     apply_niche_setup,
@@ -205,6 +205,18 @@ class StatusPatch(BaseModel):
     status: str
 
 
+class CrmTakeRequest(BaseModel):
+    prospect_id: str = ""
+    company_id: str = ""
+
+
+class CrmUpdateRequest(BaseModel):
+    status: str | None = None
+    crm_notes: str | None = None
+    next_followup_at: str | None = None
+    last_contact_at: str | None = None
+
+
 class AgentTaskCompletion(BaseModel):
     response_json: str
 
@@ -267,6 +279,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
         version="0.4.0",
         lifespan=_lifespan,
     )
+    # Доступ к StateManager для инструментов и тестов
+    app.state.sm = state
 
     @app.middleware("http")
     async def _preview_headers(request: Request, call_next):
@@ -1014,6 +1028,68 @@ def create_app(db_path: str | None = None) -> FastAPI:
             d["full_name"] = p.full_name
             out.append(d)
         return {"items": out}
+
+    # ── CRM: только взятые в работу / с кем коммуницируем ──
+
+    @app.get("/api/crm")
+    async def api_crm(stage: str | None = None, city: str = "", limit: int = 500):
+        rows = await state.get_crm_prospects(stage=stage, city=city or None, limit=limit)
+        stages = [
+            {"status": s, "label": lbl, "count": 0}
+            for s, lbl in CRM_STAGES.items()
+            if s in CRM_ACTIVE_STATUSES
+        ]
+        by_stage: dict[str, int] = {}
+        for r in rows:
+            by_stage[r.get("status", "")] = by_stage.get(r.get("status", ""), 0) + 1
+        for s in stages:
+            s["count"] = by_stage.get(s["status"], 0)
+        return {"items": rows, "stages": stages, "total": len(rows)}
+
+    @app.post("/api/crm/take")
+    async def api_crm_take(body: CrmTakeRequest):
+        """Взять контакт или организацию в работу (new → in_work)."""
+        try:
+            if body.prospect_id:
+                p = await state.take_prospect_into_work(body.prospect_id)
+            elif body.company_id:
+                p = await state.take_company_into_work(body.company_id)
+            else:
+                raise HTTPException(status_code=400, detail="Нужен prospect_id или company_id")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not p:
+            raise HTTPException(status_code=404, detail="Контакт не найден")
+        d = asdict(p)
+        d["full_name"] = p.full_name
+        return {"ok": True, "prospect": d}
+
+    @app.patch("/api/crm/{prospect_id}")
+    async def api_crm_patch(prospect_id: str, patch: CrmUpdateRequest):
+        """Обновить этап, заметки, дату касания и следующий шаг по контакту."""
+        try:
+            ok = await state.set_prospect_crm(
+                prospect_id,
+                status=patch.status,
+                crm_notes=patch.crm_notes,
+                next_followup_at=patch.next_followup_at,
+                last_contact_at=patch.last_contact_at,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="Контакт не найден или пустое обновление")
+        return {"ok": True, "id": prospect_id}
+
+    @app.post("/api/crm/{prospect_id}/contacted")
+    async def api_crm_contacted(prospect_id: str):
+        """Пометить «связались»: фиксирует дату касания и переводит этап на contacted."""
+        p = await state.mark_prospect_contacted(prospect_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Контакт не найден")
+        d = asdict(p)
+        d["full_name"] = p.full_name
+        return {"ok": True, "prospect": d}
 
     @app.get("/api/drafts")
     async def api_drafts(

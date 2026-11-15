@@ -30,6 +30,9 @@ class Prospect:
     status: str = "new"
     score: int = 0
     personalization_notes: str = ""
+    last_contact_at: str = ""
+    next_followup_at: str = ""
+    crm_notes: str = ""
     created_at: str = ""
     updated_at: str = ""
 
