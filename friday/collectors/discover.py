@@ -4,12 +4,17 @@
 1. `hh_ru`          — открытый бесплатный API HeadHunter (`api.hh.ru`, без ключей!):
                       находит реальные компании РФ по вакансиям (`icp.hiring_signals` или запросу),
                       достаёт официальный сайт работодателя и фиксирует сигналы найма.
-2. `ddg_ru`         — бесплатный веб-поиск по Рунету с отсевом агрегаторов и справочников.
-3. `osm_ru`         — бесплатный поиск организаций через OpenStreetMap Overpass по городам РФ.
-4. `yandex_search`  — Яндекс Search API v2 (органическая выдача, включая позиции 11–30).
-5. `twogis`         — 2ГИС Catalog API (рейтинг, отзывы, контакты, мессенджеры, сайт).
-6. `yandex_maps`    — Яндекс Поиск по организациям (рейтинг, отзывы, сайт, телефон).
-7. `import`         — импорт CSV / JSON / TXT (выгрузки Контур.Компас, СБИС, 2ГИС, список доменов `.ru`/`.рф`).
+2. `ddg_ru`         — бесплатный веб-поиск по Рунету с отсевом агрегаторов и справочников
+                      + дополнительные вариации запросов (официальный сайт, рейтинг организаций).
+3. `aggregators_ru` — карточки организаций на агрегаторах (Zoon, Flamp, 2ГИС, Оргпейдж,
+                      advokats.ru, 101advokat.ru) и в TenChat через DDG `site:`.
+4. `perplexity`     — Perplexity AI-поиск с веб-грунтовкой (sonar, нужен PERPLEXITY_API_KEY):
+                      реальные организации со ссылками, верифицируются последующим аудитом.
+5. `osm_ru`         — бесплатный поиск организаций через OpenStreetMap Overpass по городам РФ.
+6. `yandex_search`  — Яндекс Search API v2 (органическая выдача, включая позиции 11–30).
+7. `twogis`         — 2ГИС Catalog API (рейтинг, отзывы, контакты, мессенджеры, сайт).
+8. `yandex_maps`    — Яндекс Поиск по организациям (рейтинг, отзывы, сайт, телефон).
+9. `import`         — импорт CSV / JSON / TXT (выгрузки Контур.Компас, СБИС, 2ГИС, список доменов `.ru`/`.рф`).
 """
 
 from __future__ import annotations
@@ -612,8 +617,8 @@ def _unwrap_ddg_href(href: str) -> str:
     return href
 
 
-async def discover_ddg_ru(query: str, city: str, *, limit: int = 20) -> list[DiscoveredItem]:
-    full_q = f"{query} {city}".strip()
+async def discover_ddg_ru(query: str, city: str, *, limit: int = 20, full_query: str = "") -> list[DiscoveredItem]:
+    full_q = full_query.strip() or f"{query} {city}".strip()
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -654,6 +659,208 @@ async def discover_ddg_ru(query: str, city: str, *, limit: int = 20) -> list[Dis
             if len(items) >= limit:
                 break
     return items
+
+
+# ── 5b. Агрегаторы и TenChat через DDG site: — карточки организаций, не попавшие в органику ──
+
+AGGREGATOR_SITE_QUERIES: list[tuple[str, str]] = [
+    # (site-фильтр, префикс названия источника)
+    ("site:tenchat.ru", "tenchat"),
+    ("site:zoon.ru", "aggregators_ru"),
+    ("site:flamp.ru", "aggregators_ru"),
+    ("site:2gis.ru", "aggregators_ru"),
+    ("site:advokats.ru", "aggregators_ru"),
+    ("site:101advokat.ru", "aggregators_ru"),
+    ("site:orgpage.ru", "aggregators_ru"),
+]
+
+AGG_CARD_TITLE_TAIL_RE = re.compile(
+    r"\s*[—–-]\s*(?:ZOON|Flamp|2ГИС|2Gis|TenChat|Агрегатор|справочник|адрес[а-я]*|отзывы|телефон|рейтинг).*$|"
+    r"\s*\|\s*(?:ZOON|Flamp|2ГИС|TenChat|Отзывы|Отзыв).*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_aggregator_title(raw_title: str) -> str:
+    t = re.sub(r"<[^>]+>", "", unescape(raw_title or "")).strip()
+    t = AGG_CARD_TITLE_TAIL_RE.sub("", t).strip()
+    return t[:140]
+
+
+async def discover_aggregators_ru(query: str, city: str, *, limit: int = 25) -> list[DiscoveredItem]:
+    """Карточки организаций на агрегаторах (Zoon, Flamp, 2ГИС, Оргпейдж) и в TenChat.
+
+    Источники без своего сайта (сайт пуст) — это тоже цель: карточка на агрегаторе/в TenChat
+    означает отсутствие собственного сайта, что фиксируется сигналом NO_WEBSITE_ON_MAP.
+    """
+    full_q_base = f"{query} {city}".strip()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    }
+    items: list[DiscoveredItem] = []
+    seen_urls: set[str] = set()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.5), follow_redirects=True) as client:
+        for site_filter, src_label in AGGREGATOR_SITE_QUERIES:
+            if len(items) >= limit:
+                break
+            full_q = f"{site_filter} {full_q_base}"
+            try:
+                resp = await client.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": full_q, "kl": "ru-ru"},
+                    headers=headers,
+                )
+            except httpx.HTTPError:
+                continue
+            if resp.status_code != 200:
+                continue
+            for match in DDG_RESULT_RE.finditer(resp.text):
+                raw_href, raw_title = match.group(1), match.group(2)
+                url = _unwrap_ddg_href(raw_href)
+                if not url.startswith(("http://", "https://")):
+                    continue
+                host = urlparse(url).netloc.lower().removeprefix("www.")
+                if site_filter.split(":")[1] not in host:
+                    continue
+                if url in seen_urls:
+                    continue
+                clean_title = _clean_aggregator_title(raw_title)
+                if not clean_title:
+                    continue
+                slug = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ_-]+", "_", urlparse(url).path)[-48:] or "card"
+                obs: list[dict] = []
+                if src_label == "tenchat":
+                    obs.append(
+                        {
+                            "signal_code": "NO_WEBSITE_ON_MAP",
+                            "collector": "tenchat",
+                            "value_text": "Профиль организации в TenChat — соцпрофиль вместо собственного сайта",
+                        }
+                    )
+                else:
+                    obs.append(
+                        {
+                            "signal_code": "NO_WEBSITE_ON_MAP",
+                            "collector": "aggregators_ru",
+                            "value_text": "Карточка только на агрегаторе без собственного сайта",
+                        }
+                    )
+                seen_urls.add(url)
+                items.append(
+                    DiscoveredItem(
+                        name=clean_title,
+                        website="",
+                        city=city,
+                        industry=query,
+                        source=src_label,
+                        source_url=url,
+                        external_id=f"{src_label}:{host}{slug}"[:120],
+                        observations=obs,
+                    )
+                )
+                if len(items) >= limit:
+                    break
+    return items
+
+
+# ── 5c. Perplexity AI-поиск (web-grounded LLM) — реальные организации со ссылками ──
+
+PERPLEXITY_JSON_INSTRUCTION = (
+    "Ты поисковый ассистент. Найди в интернете реальные действующие организации по запросу: "
+    "{query} в городе {city}. Верни ТОЛЬКО валидный JSON-массив без пояснений: "
+    '[{"name": "точное название организации", "website": "домен или URL официального сайта", '
+    '"address": "адрес или пусто", "phone": "телефон или пусто"}]. '
+    "Правила: только реально существующие организации; каждый website должен быть настоящим доменом; "
+    "не выдумывай названия и домены; без повторов; максимум {limit} записей."
+)
+
+
+def parse_perplexity_answer(text: str) -> list[dict]:
+    """Извлекает JSON-массив организаций из ответа Perplexity/AI-поиска."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    if "```" in raw:
+        raw = re.sub(r"```(?:json)?", "", raw).strip()
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        return []
+    try:
+        data = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [x for x in data if isinstance(x, dict)]
+
+
+async def discover_perplexity(query: str, city: str, *, limit: int = 20) -> list[DiscoveredItem]:
+    """Perplexity AI-поиск с веб-грунтовкой (sonar). Требует PERPLEXITY_API_KEY; иначе пусто."""
+    api_key = os.getenv("PERPLEXITY_API_KEY", "").strip()
+    if not api_key:
+        return []
+    prompt = PERPLEXITY_JSON_INSTRUCTION.format(query=query, city=city, limit=min(limit, 40))
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": os.getenv("PERPLEXITY_MODEL", "sonar"),
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=8.0)) as client:
+            resp = await client.post(
+                "https://api.perplexity.ai/chat/completions",
+                json=payload,
+                headers=headers,
+            )
+        if resp.status_code != 200:
+            return []
+        content = resp.json()["choices"][0]["message"]["content"]
+    except (httpx.HTTPError, KeyError, IndexError, ValueError):
+        return []
+    candidates = parse_perplexity_answer(content)
+    items: list[DiscoveredItem] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        name = str(cand.get("name") or "").strip()[:140]
+        site = str(cand.get("website") or "").strip()
+        if not name or not site:
+            continue
+        if site.lower() in seen:
+            continue
+        seen.add(site.lower())
+        if is_junk_ru_domain(site):
+            continue
+        dom = normalize_domain_idna(site)
+        website = site if site.startswith("http") else (f"https://{dom}" if dom else "")
+        items.append(
+            DiscoveredItem(
+                name=name,
+                website=website,
+                city=str(cand.get("city") or city).strip(),
+                industry=query,
+                address=str(cand.get("address") or "").strip()[:180],
+                phone=str(cand.get("phone") or "").strip()[:40],
+                source="perplexity",
+                source_url=website,
+                external_id=f"perplexity:{dom or slugify_name(name)}"[:120],
+            )
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
+def slugify_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower())[:40].strip("-") or "org"
 
 
 # ── 6. Бесплатный поиск локальных компаний в OpenStreetMap (Overpass RU) ──
@@ -961,6 +1168,10 @@ _PROVIDER_ALIASES = {
     "hh": "hh_ru",
     "web": "ddg_ru",
     "osm": "osm_ru",
+    "aggregators": "aggregators_ru",
+    "tenchat": "aggregators_ru",
+    "ai": "perplexity",
+    "ai_search": "perplexity",
 }
 
 
@@ -1032,12 +1243,44 @@ async def run_discover(
                 collected_pairs.extend((it, None) for it in hh_found[:limit])
                 used_providers.append("hh_ru")
 
-        if norm_provider == "ddg_ru" or (norm_provider == "auto" and len(collected_pairs) < limit):
+        if norm_provider in ("auto", "ddg_ru"):
             try:
                 res = await discover_ddg_ru(query, city, limit=limit)
                 if res:
                     collected_pairs.extend((it, None) for it in res)
                     used_providers.append("ddg_ru")
+            except (httpx.HTTPError, OSError):
+                network_errors += 1
+
+        # Дополнительные запросы органики (вариации формулировок ниши) — больше уникальных организаций
+        if norm_provider in ("auto", "ddg_ru") and len(collected_pairs) < limit:
+            for extra_q in [f"{query} официальный сайт", f"{query} рейтинг организаций"]:
+                if len(collected_pairs) >= limit:
+                    break
+                try:
+                    res = await discover_ddg_ru(query, city, limit=limit, full_query=f"{extra_q} {city}".strip())
+                    if res:
+                        collected_pairs.extend((it, None) for it in res)
+                except (httpx.HTTPError, OSError):
+                    network_errors += 1
+
+        # Агрегаторы (Zoon / Flamp / 2ГИС / Оргпейдж) и TenChat — карточки без собственных сайтов
+        if norm_provider in ("auto", "aggregators_ru", "tenchat") and len(collected_pairs) < max(limit, 10):
+            try:
+                res = await discover_aggregators_ru(query, city, limit=max(10, limit // 2))
+                if res:
+                    collected_pairs.extend((it, None) for it in res)
+                    used_providers.append("aggregators_ru")
+            except (httpx.HTTPError, OSError):
+                network_errors += 1
+
+        # Perplexity AI-поиск (веб-грунтованный LLM) — если задан PERPLEXITY_API_KEY
+        if norm_provider in ("auto", "perplexity"):
+            try:
+                res = await discover_perplexity(query, city, limit=limit)
+                if res:
+                    collected_pairs.extend((it, None) for it in res)
+                    used_providers.append("perplexity")
             except (httpx.HTTPError, OSError):
                 network_errors += 1
 
@@ -1050,7 +1293,12 @@ async def run_discover(
             except (httpx.HTTPError, OSError):
                 network_errors += 1
 
-        network_isolated = bool(not collected_pairs and network_errors > 0)
+        network_isolated = bool(
+            (not collected_pairs and network_errors > 0)
+            # Провайдер запрошен явно, но среда его не поддерживает (нет ключа/сеть закрыта):
+            # отдаём флаг, чтобы интерфейс переключился на живой поиск из браузера
+            or (norm_provider != "auto" and not collected_pairs)
+        )
         stats = await persist_discovered_items(
             state,
             collected_pairs,

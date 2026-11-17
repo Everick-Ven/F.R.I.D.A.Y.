@@ -173,6 +173,38 @@ CTA_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Соответствие законодательству РФ: 152-ФЗ (персональные данные), 149-ФЗ (cookies), КПЭА ──
+
+PRIVACY_POLICY_RE = re.compile(
+    r"политик\w*\s+(?:о\s+)?(?:конфиденциальности|обработке\s+персональных|персональных)|"
+    r"положение\s+(?:о|об)\s+персональных\s+данных|"
+    r"согласие\s+на\s+обработку\s+персональных\s+данных|"
+    r"обработка\s+персональных\s+данных|"
+    r"href=[\"'][^\"']*(?:privacy|/policy|personal-data|/pd/|soglashenie|soglasie)[^\"']*[\"']",
+    re.IGNORECASE,
+)
+CONSENT_FORM_RE = re.compile(
+    r"согласие\s+на\s+обработку\s+персональных\s+данных|"
+    r"согласи\w+\s+(?:с|на)\s+обработк\w+|"
+    r"даю\s+согласие|даю\s+своё\s+согласие|принимаю\s+(?:условия|политику)|"
+    r"ознакомлен\w*\s+с\s+политикой|подтверждаю\s+своё\s+согласие|"
+    r"type=[\"']checkbox[\"'][^>]*соглас|соглас[^>]*type=[\"']checkbox[\"']",
+    re.IGNORECASE,
+)
+COOKIE_NOTICE_RE = re.compile(
+    r"\bcookie|куки|файл[оаы]?х?\s+cookie|использован\w+\s+cookie|"
+    r"cookieconsent|js-cookie|cookie-banner|cookie_banner|cookiePolicy",
+    re.IGNORECASE,
+)
+RISKY_PROMISE_RE = re.compile(
+    r"гаранти\w*[^\n.;]{0,60}(?:результат|решение|побед\w*|успех\w*|выигрыш\w*|100\s*%)|"
+    r"(?:100\s*%|стопроцент\w*)\s*(?:гаранти\w*|результат|выигрыш\*)|"
+    r"верн\w+\s+деньги|деньги\s+(?:не\s+)?верн\w+|"
+    r"\d{2,3}\s*%\s*(?:выигран\w*|выигрыш\w*|побед\w*|успешн\w*\s+дел|дел\s+в\s+пользу)|"
+    r"(?:выигрыва\w+|побеждаем)\s+(?:в\s+)?(?:\d{2,3}\s*%|все\s+дела|любые\s+дела)",
+    re.IGNORECASE,
+)
+
 VIEWPORT_RE = re.compile(r'<meta[^>]+name=["\']viewport["\']', re.IGNORECASE)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 META_DESC_RE = re.compile(
@@ -535,6 +567,47 @@ def inspect_company_html(
 
     internal_links = _extract_internal_links(html, final_url)
 
+    # Соответствие законодательству РФ: 152-ФЗ (ПДн), 149-ФЗ (cookies), КПЭА (гарантии результата)
+    has_privacy_policy = bool(PRIVACY_POLICY_RE.search(html))
+    if not has_privacy_policy:
+        observations.append(
+            {
+                "signal_code": "NO_PRIVACY_POLICY",
+                "value_text": "Политика обработки персональных данных на сайте не найдена (ст. 18.1 152-ФЗ)",
+                "evidence_url": final_url,
+            }
+        )
+
+    if has_form and not CONSENT_FORM_RE.search(html):
+        observations.append(
+            {
+                "signal_code": "NO_CONSENT_ON_FORMS",
+                "value_text": "Формы заявок собирают данные без формулировки согласия на обработку ПДн (ст. 6, 9 152-ФЗ)",
+                "evidence_url": final_url,
+            }
+        )
+
+    has_cookie_notice = bool(COOKIE_NOTICE_RE.search(html))
+    if not has_cookie_notice:
+        observations.append(
+            {
+                "signal_code": "NO_COOKIE_NOTICE",
+                "value_text": "Нет уведомления об обработке cookies (обязательно с 1 сентября 2025, п. 10 ч. 1 ст. 8 149-ФЗ)",
+                "evidence_url": final_url,
+            }
+        )
+
+    risky_m = RISKY_PROMISE_RE.search(html)
+    if risky_m:
+        frag = re.sub(r"\s+", " ", (risky_m.group(0) or "")).strip()[:140]
+        observations.append(
+            {
+                "signal_code": "RISKY_LEGAL_PROMISES",
+                "value_text": f"Гарантии результата на сайте (ст. 17 КПЭА): «{frag}»",
+                "evidence_url": final_url,
+            }
+        )
+
     title_m = TITLE_RE.search(html)
     title = re.sub(r"\s+", " ", unescape(title_m.group(1))).strip()[:180] if title_m else ""
     desc_m = META_DESC_RE.search(html)
@@ -562,6 +635,8 @@ def inspect_company_html(
         "is_landing": is_landing,
         "stale_year": stale_year,
         "internal_links": internal_links,
+        "has_privacy_policy": has_privacy_policy,
+        "has_cookie_notice": has_cookie_notice,
         "observations": observations,
     }
 

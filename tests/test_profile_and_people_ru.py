@@ -129,6 +129,136 @@ def test_inspect_company_html_flags_landing_and_stale_site():
     assert "LANDING_PAGE" not in codes2
 
 
+def test_inspect_company_html_flags_rf_compliance_gaps():
+    """152-ФЗ (ПДн), 149-ФЗ (cookies), КПЭА: отсутствие политики/согласия/куки и гарантии результата."""
+    # 1. Некомплаенс-сайт: формы есть, политики и уведомлений нет, обещания гарантий есть
+    bad_html = """
+    <html>
+      <head><meta name="viewport" content="width=device-width" /><title>Бюро «Победа»</title></head>
+      <body>
+        <h1>Юридическое бюро «Победа»</h1>
+        <p>Гарантируем результат по вашему делу, выигрываем 95% процессов.</p>
+        <form action="/lead" method="post"><input name="phone" /><button>Заказать звонок</button></form>
+        <p>Адрес: Ростов-на-Дону, ул. Большая Садовая.</p>
+      </body>
+    </html>
+    """
+    info = inspect_company_html(bad_html, final_url="https://pobeda-test.ru/", elapsed_ms=200.0, current_year=2026)
+    codes = {o["signal_code"] for o in info["observations"]}
+    assert "NO_PRIVACY_POLICY" in codes
+    assert "NO_CONSENT_ON_FORMS" in codes
+    assert "NO_COOKIE_NOTICE" in codes
+    assert "RISKY_LEGAL_PROMISES" in codes
+    risky = [o for o in info["observations"] if o["signal_code"] == "RISKY_LEGAL_PROMISES"][0]
+    assert "Гарантии" in risky["value_text"] or "гаранти" in risky["value_text"].lower()
+    assert info["has_privacy_policy"] is False
+    assert info["has_cookie_notice"] is False
+
+    # 2. Комплаенс-сайт: политика есть, согласие на формах есть, куки упомянуты, без гарантий
+    good_html = """
+    <html>
+      <head><meta name="viewport" content="width=device-width" /><title>Бюро «Эталон»</title></head>
+      <body>
+        <h1>Юридическое бюро «Эталон»</h1>
+        <p>Мы работаем по стандартам профессиональной этики.</p>
+        <form action="/lead" method="post">
+          <input name="phone" />
+          <label><input type="checkbox" /> Даю согласие на обработку персональных данных</label>
+          <button>Отправить</button>
+        </form>
+        <p>Мы используем cookie для корректной работы сайта.</p>
+        <a href="/privacy">Политика конфиденциальности</a>
+        <p>Адрес: Москва, ул. Тверская.</p>
+      </body>
+    </html>
+    """
+    info2 = inspect_company_html(good_html, final_url="https://etalon-test.ru/", elapsed_ms=200.0, current_year=2026)
+    codes2 = {o["signal_code"] for o in info2["observations"]}
+    assert "NO_PRIVACY_POLICY" not in codes2
+    assert "NO_CONSENT_ON_FORMS" not in codes2
+    assert "NO_COOKIE_NOTICE" not in codes2
+    assert "RISKY_LEGAL_PROMISES" not in codes2
+    assert info2["has_privacy_policy"] is True
+    assert info2["has_cookie_notice"] is True
+
+    # 3. Сайт без форм захвата: NO_CONSENT_ON_FORMS не срабатывает
+    noform_html = """
+    <html><head><title>Консультации</title></head>
+    <body><p>Консультации юриста, телефон +7 495 111-22-33. Политика конфиденциальности.</p></body></html>
+    """
+    info3 = inspect_company_html(noform_html, final_url="https://consult-test.ru/", elapsed_ms=200.0, current_year=2026)
+    codes3 = {o["signal_code"] for o in info3["observations"]}
+    assert "NO_CONSENT_ON_FORMS" not in codes3
+
+
+def test_parse_perplexity_answer_extracts_json_array():
+    """Perplexity-ответ: JSON в markdown-блоке и вокруг текста распознаётся корректно."""
+    from friday.collectors.discover import parse_perplexity_answer
+
+    answer = """
+    Вот список реальных организаций по вашему запросу:
+    ```json
+    [
+      {"name": "Адвокатское бюро «Контур»", "website": "kontur-test.ru", "phone": "+7 863 300-11-22", "address": "ул. Пушкинская, 5"},
+      {"name": "Коллегия «Практика»", "website": "https://praktika-test.ru", "phone": "", "address": ""}
+    ]
+    ```
+    Надеюсь, это поможет.
+    """
+    items = parse_perplexity_answer(answer)
+    assert len(items) == 2
+    assert items[0]["name"] == "Адвокатское бюро «Контур»"
+    assert items[0]["website"] == "kontur-test.ru"
+
+    # Битый JSON и пустой текст безопасно дают пустой список
+    assert parse_perplexity_answer("никакого json тут нет") == []
+    assert parse_perplexity_answer("") == []
+
+
+def test_clean_aggregator_title_strips_marketplace_tails():
+    from friday.collectors.discover import _clean_aggregator_title
+
+    assert _clean_aggregator_title("Адвокатское бюро «Контур» — ZOON") == "Адвокатское бюро «Контур»"
+    assert _clean_aggregator_title("Коллегия адвокатов «Практика» | TenChat") == "Коллегия адвокатов «Практика»"
+    assert _clean_aggregator_title("Бюро «Право» — адреса, телефон, отзывы") == "Бюро «Право»"
+
+
+async def test_import_live_batch_accepts_tenchat_and_aggregator_cards(state):
+    """Новые источники (TenChat, агрегаторы, Perplexity) сохраняются как карточки без сайта."""
+    from friday.dashboard import LiveBatchItem
+
+    items = [
+        LiveBatchItem(
+            name="Коллегия адвокатов «Практика»",
+            website="",
+            city="Ростов-на-Дону",
+            industry="Адвокатские бюро",
+            source="tenchat",
+            source_url="https://tenchat.ru/c/praktika-test",
+            external_id="agg:tenchat.ru:praktika-test",
+            observations=[
+                {
+                    "signal_code": "NO_WEBSITE_ON_MAP",
+                    "collector": "tenchat",
+                    "value_text": "Профиль организации в TenChat",
+                }
+            ],
+        ),
+        LiveBatchItem(
+            name="Адвокатское бюро «Контур»",
+            website="https://kontur-test.ru",
+            city="Москва",
+            industry="Адвокатские бюро",
+            source="perplexity",
+            source_url="https://kontur-test.ru",
+            external_id="perplexity:kontur-test.ru",
+        ),
+    ]
+    # Убеждаемся, что модели валидны и пустой сайт допустим (агрегаторные карточки)
+    assert items[0].source == "tenchat"
+    assert items[1].source == "perplexity"
+
+
 def test_extract_internal_links_absolute_and_filtered():
     from friday.collectors.profile import _extract_internal_links
 

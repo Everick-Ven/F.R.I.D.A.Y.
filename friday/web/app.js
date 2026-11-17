@@ -296,13 +296,20 @@ function normalizeOriginUrl(urlStr) {
   }
 }
 
-function expandSearchQueries(baseQuery, extraQueries = [], maxVariants = 4) {
+function expandSearchQueries(baseQuery, extraQueries = [], maxVariants = 6) {
   const q0 = (baseQuery || "").trim();
   const out = [];
   if (q0) out.push(q0);
   const low = q0.toLowerCase();
   if (low.includes("адвокат") || low.includes("юрист") || low.includes("коллеги") || low.includes("бюро")) {
-    ["адвокатское бюро", "коллегия адвокатов", "юридическая фирма", "адвокатская контора"].forEach((v) => {
+    [
+      "адвокатское бюро",
+      "коллегия адвокатов",
+      "адвокатская контора",
+      "юридическая фирма",
+      "адвокатский кабинет",
+      "правовое бюро",
+    ].forEach((v) => {
       if (!out.some((x) => x.toLowerCase() === v)) out.push(v);
     });
   } else if (low.includes("стомат") || low.includes("клиник") || low.includes("медцентр")) {
@@ -442,6 +449,154 @@ async function searchOrganicSitesRu(queries, city, maxItems) {
         });
       }
     }
+  }
+  return found;
+}
+
+/* ── Источник 1b: Карточки организаций на агрегаторах и в TenChat (через DDG site:) ── */
+const AGGREGATOR_SITES = [
+  { host: "tenchat.ru", source: "tenchat", label: "TenChat" },
+  { host: "zoon.ru", source: "aggregators_ru", label: "Zoon" },
+  { host: "flamp.ru", source: "aggregators_ru", label: "Flamp" },
+  { host: "2gis.ru", source: "aggregators_ru", label: "2ГИС" },
+  { host: "advokats.ru", source: "aggregators_ru", label: "Advokats" },
+  { host: "101advokat.ru", source: "aggregators_ru", label: "101advokat" },
+  { host: "orgpage.ru", source: "aggregators_ru", label: "Orgpage" },
+];
+
+function cleanAggregatorTitle(rawTitle) {
+  let t = String(rawTitle || "")
+    .replace(/\s*[—–-]\s*(ZOON|Flamp|2ГИС|2Gis|TenChat|Агрегатор|справочник|адрес[а-я]*|отзывы|телефон|рейтинг).*$/i, "")
+    .replace(/\s*\|\s*(ZOON|Flamp|2ГИС|TenChat|Отзывы|Отзыв|профиль|компани).*$|::\s*TenChat.*$/i, "")
+    .replace(/\*\*/g, "")
+    .trim();
+  if (t.length > 95) t = t.slice(0, 95).trim();
+  return t;
+}
+
+async function searchAggregatorCardsRu(queries, city, maxItems) {
+  const found = [];
+  const seenUrls = new Set();
+
+  for (const q of queries.slice(0, 2)) {
+    if (found.length >= maxItems) break;
+    for (const site of AGGREGATOR_SITES) {
+      if (found.length >= maxItems) break;
+      const ddgQuery = `site:${site.host} ${q} ${city}`;
+      const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(ddgQuery)}`;
+      const md = await fetchTextWithTimeout(`https://r.jina.ai/${ddgUrl}`, 10000);
+      const blocks = parseDdgMarkdownBlocks(md);
+
+      for (const b of blocks) {
+        if (found.length >= maxItems) break;
+        if (!b.url || !b.url.includes(site.host)) continue;
+        if (seenUrls.has(b.url)) continue;
+        const cleanName = cleanAggregatorTitle(b.title);
+        if (!cleanName || cleanName.length < 4) continue;
+        // Фильтруем служебные страницы агрегатора (категории, города, вход)
+        if (/^(категории|города|вход|регистрация|о сервисе|все (адвокаты|компании|организации))/i.test(cleanName)) continue;
+        if (!textMatchesCity(`${cleanName} ${b.snippet}`, city)) continue;
+        seenUrls.add(b.url);
+
+        const obs = [
+          {
+            signal_code: "NO_WEBSITE_ON_MAP",
+            collector: site.source,
+            value_text:
+              site.source === "tenchat"
+                ? "Профиль организации в TenChat — соцпрофиль вместо собственного сайта"
+                : `Карточка только на агрегаторе ${site.label} без собственного сайта`,
+            evidence_url: b.url,
+          },
+        ];
+
+        found.push({
+          name: cleanName,
+          website: "",
+          city,
+          industry: queries[0] || "",
+          phone: extractPhoneFromSnippet(b.snippet),
+          source: site.source,
+          source_url: b.url,
+          external_id: `agg:${site.host}:${b.url.split(/[#?]/)[0].split("/").filter(Boolean).pop() || "card"}`.slice(0, 110),
+          description: b.snippet.slice(0, 280),
+          observations: obs,
+        });
+      }
+    }
+  }
+  return found;
+}
+
+/* ── Источник 1c: Perplexity-стиль AI-поиск с веб-грунтовкой и обязательной верификацией ── */
+async function searchAiPerplexityRu(queries, city, maxItems) {
+  let bCfg = null;
+  try {
+    bCfg = await api("/api/brain/browser-config");
+  } catch (_) {
+    return [];
+  }
+  const base = String(bCfg?.api_base_url || "").toLowerCase();
+  const model = String(bCfg?.model || "").trim();
+  // Веб-грунтовка: OpenRouter поддерживает суффикс ":online" (поиск как у Perplexity Sonar)
+  const searchModel = base.includes("openrouter") && model ? `${model}:online` : model || "openai";
+
+  const prompt =
+    `Найди в интернете реальные действующие организации по запросу: ${queries[0] || ""} в городе ${city}. ` +
+    "Верни ТОЛЬКО валидный JSON-массив без пояснений в формате: " +
+    '[{"name": "точное название организации", "website": "домен официального сайта", "phone": "телефон или пусто", "address": "адрес или пусто"}]. ' +
+    `Правила: только реально существующие организации города ${city}; каждый website должен быть настоящим работающим доменом; ` +
+    `не выдумывай названия и домены; без повторов; максимум ${maxItems} записей; источники: официальные сайты, карты, агрегаторы, TenChat.`;
+
+  let raw = "";
+  try {
+    raw = await callBrowserLlmText([{ role: "user", content: prompt }], { ...bCfg, model: searchModel });
+  } catch (_) {
+    raw = "";
+  }
+  if (!raw) return [];
+
+  // Извлекаем JSON-массив из ответа модели
+  let arr = [];
+  try {
+    const cleaned = raw.replace(/```(?:json)?/g, "").trim();
+    const s = cleaned.indexOf("[");
+    const e = cleaned.lastIndexOf("]");
+    if (s !== -1 && e > s) arr = JSON.parse(cleaned.slice(s, e + 1));
+  } catch (_) {
+    arr = [];
+  }
+  if (!Array.isArray(arr)) return [];
+
+  const found = [];
+  const seenSites = new Set();
+  for (const c of arr) {
+    if (found.length >= maxItems) break;
+    const name = String(c?.name || "").trim();
+    const site = String(c?.website || "").trim();
+    if (!name || !site || name.length < 4) continue;
+    const origin = normalizeOriginUrl(site.startsWith("http") ? site : `https://${site}`);
+    if (!origin || seenSites.has(origin) || isJunkHost(origin)) continue;
+    seenSites.add(origin);
+
+    // Обязательная верификация: сайт должен реально открываться и упоминать город
+    const md = await fetchTextWithTimeout(`https://r.jina.ai/${origin}`, 9000);
+    if (!md || md.length < 200) continue;
+    if (!textMatchesCity(md, city)) continue;
+
+    found.push({
+      name: cleanCompanyTitle(name, new URL(origin).hostname),
+      website: origin,
+      city,
+      industry: queries[0] || "",
+      phone: String(c?.phone || "").trim() || extractPhoneFromSnippet(md.slice(0, 4000)),
+      address: String(c?.address || "").trim(),
+      source: "perplexity",
+      source_url: origin,
+      external_id: `perplexity:${new URL(origin).hostname}`.slice(0, 110),
+      description: String(md).replace(/\s+/g, " ").trim().slice(0, 280),
+      observations: [],
+    });
   }
   return found;
 }
@@ -746,12 +901,12 @@ async function auditCompanySitesLive(targets, onProgress) {
 /* ── Полный многоисточниковый поиск по целевому городу ── */
 async function browserLiveDiscover(query, city, limit, provider, extraQueries = []) {
   const targetLimit = Math.max(5, Math.min(150, Number(limit) || 30));
-  const queries = expandSearchQueries(query, extraQueries, targetLimit > 20 ? 4 : 2);
+  const queries = expandSearchQueries(query, extraQueries, targetLimit > 20 ? 6 : 4);
 
   renderJobCard({
     title: `Поиск организаций (${city})`,
-    stage: `Сбор живых сайтов и карточек по г. ${city} (запросов: ${queries.length})…`,
-    percent: 32,
+    stage: `Сбор живых сайтов, агрегаторов, TenChat и AI-поиска по г. ${city} (запросов: ${queries.length})…`,
+    percent: 28,
     status: "running",
     steps: [
       { label: `Поиск в г. ${city}`, status: "active" },
@@ -761,8 +916,14 @@ async function browserLiveDiscover(query, city, limit, provider, extraQueries = 
   });
 
   const tasks = [];
-  if (provider === "auto" || provider === "web" || provider === "yandex_search") {
+  if (provider === "auto" || provider === "web" || provider === "yandex_search" || provider === "ddg_ru") {
     tasks.push(searchOrganicSitesRu(queries, city, targetLimit));
+  }
+  if (provider === "auto" || provider === "aggregators" || provider === "tenchat") {
+    tasks.push(searchAggregatorCardsRu(queries, city, Math.ceil(targetLimit * 0.6)));
+  }
+  if (provider === "auto" || provider === "perplexity" || provider === "ai") {
+    tasks.push(searchAiPerplexityRu(queries, city, Math.ceil(targetLimit * 0.5)));
   }
   if (provider === "auto" || provider === "yandex_maps") {
     tasks.push(searchYandexMapsCardsRu(queries, city, Math.ceil(targetLimit * 0.75)));
@@ -1132,6 +1293,10 @@ const FALLBACK_SIGNAL_LABELS_RU = {
   STALE_SITE: "Сайт давно не обновлялся",
   BROKEN_LINKS: "Битые ссылки на сайте",
   BROKEN_LINKS_MANY: "Много битых ссылок",
+  NO_PRIVACY_POLICY: "Нет политики ПДн (152-ФЗ)",
+  NO_CONSENT_ON_FORMS: "Формы без согласия на обработку ПДн",
+  NO_COOKIE_NOTICE: "Нет уведомления о cookies (149-ФЗ)",
+  RISKY_LEGAL_PROMISES: "Гарантии результата (ст. 17 КПЭА)",
   NO_ONLINE_CAPTURE: "Нет форм захвата на сайте",
   NO_YANDEX_METRIKA: "Нет счётчика Яндекс.Метрики",
   NO_MESSENGER_WIDGET: "Нет виджетов мессенджеров",
@@ -1191,6 +1356,9 @@ async function loadCompanies() {
     yandex_search: "Яндекс Поиск",
     twogis: "2ГИС",
     yandex_maps: "Яндекс Карты",
+    aggregators_ru: "Агрегаторы (Zoon/Flamp/2ГИС)",
+    tenchat: "TenChat",
+    perplexity: "AI-поиск (Perplexity)",
     import_file: "Импорт файла",
   };
 
