@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 
 from friday.config import FridayConfig, load_config
+from friday.firecrawl_client import firecrawl_enabled, search_web
 from friday.gate import is_suppressed, normalize_domain_idna
 from friday.models.company import Company
 from friday.models.prospect import Prospect
@@ -767,6 +768,50 @@ async def discover_aggregators_ru(query: str, city: str, *, limit: int = 25) -> 
     return items
 
 
+# ── 5c-1. Firecrawl v2 search — веб-поиск с чистыми ссылками (keyless или с ключом) ──
+
+def _clean_firecrawl_title(raw_title: str) -> str:
+    t = re.sub(r"<[^>]+>", "", unescape(raw_title or "")).strip()
+    t = re.sub(r"\s*[—–-]\s*(официальный сайт|главная|контакты|услуги|цены|отзывы).*$", "", t, flags=re.IGNORECASE)
+    return t[:140]
+
+
+async def discover_firecrawl(query: str, city: str, *, limit: int = 20) -> list[DiscoveredItem]:
+    """Веб-поиск Firecrawl (v2 /search): реальные сайты организаций по запросу и городу.
+
+    Работает без ключа (keyless-лимит на IP) и с ключом FIRECRAWL_API_KEY; режим `off` отключает.
+    """
+    results = await search_web(f"{query} {city}".strip(), limit=limit)
+    items: list[DiscoveredItem] = []
+    seen: set[str] = set()
+    for r in results:
+        url = str(r.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        dom = normalize_domain_idna(url)
+        if not dom or dom in seen or is_junk_ru_domain(dom):
+            continue
+        seen.add(dom)
+        clean_title = _clean_firecrawl_title(r.get("title") or "")
+        if not clean_title:
+            continue
+        items.append(
+            DiscoveredItem(
+                name=clean_title,
+                website=f"https://{dom}",
+                city=city,
+                industry=query,
+                source="firecrawl",
+                source_url=url,
+                external_id=f"firecrawl:{dom}"[:120],
+                description=str(r.get("description") or "").strip()[:280],
+            )
+        )
+        if len(items) >= limit:
+            break
+    return items
+
+
 # ── 5c. Perplexity AI-поиск (web-grounded LLM) — реальные организации со ссылками ──
 
 PERPLEXITY_JSON_INSTRUCTION = (
@@ -1172,6 +1217,7 @@ _PROVIDER_ALIASES = {
     "tenchat": "aggregators_ru",
     "ai": "perplexity",
     "ai_search": "perplexity",
+    "firecrawl_search": "firecrawl",
 }
 
 
@@ -1281,6 +1327,19 @@ async def run_discover(
                 if res:
                     collected_pairs.extend((it, None) for it in res)
                     used_providers.append("perplexity")
+            except (httpx.HTTPError, OSError):
+                network_errors += 1
+
+        # Firecrawl v2 search: keyless/ключ/свой инстанс (FIRECRAWL_API_URL, FIRECRAWL_MODE).
+        # В auto — догоняет, когда дешёвых источников набралось меньше половины лимита.
+        if norm_provider == "firecrawl" or (
+            norm_provider == "auto" and firecrawl_enabled() and len(collected_pairs) < max(5, limit // 2)
+        ):
+            try:
+                res = await discover_firecrawl(query, city, limit=max(10, limit // 2))
+                if res:
+                    collected_pairs.extend((it, None) for it in res)
+                    used_providers.append("firecrawl")
             except (httpx.HTTPError, OSError):
                 network_errors += 1
 

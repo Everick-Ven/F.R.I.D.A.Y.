@@ -916,22 +916,24 @@ async function browserLiveDiscover(query, city, limit, provider, extraQueries = 
   });
 
   const tasks = [];
-  if (provider === "auto" || provider === "web" || provider === "yandex_search" || provider === "ddg_ru") {
+  // В Live Preview Firecrawl-провайдер выполняется браузерными источниками (ключи не покидают сервер)
+  const browserProvider = provider === "firecrawl" ? "auto" : provider;
+  if (browserProvider === "auto" || browserProvider === "web" || browserProvider === "yandex_search" || browserProvider === "ddg_ru") {
     tasks.push(searchOrganicSitesRu(queries, city, targetLimit));
   }
-  if (provider === "auto" || provider === "aggregators" || provider === "tenchat") {
+  if (browserProvider === "auto" || browserProvider === "aggregators" || browserProvider === "tenchat") {
     tasks.push(searchAggregatorCardsRu(queries, city, Math.ceil(targetLimit * 0.6)));
   }
-  if (provider === "auto" || provider === "perplexity" || provider === "ai") {
+  if (browserProvider === "auto" || browserProvider === "perplexity" || browserProvider === "ai") {
     tasks.push(searchAiPerplexityRu(queries, city, Math.ceil(targetLimit * 0.5)));
   }
-  if (provider === "auto" || provider === "yandex_maps") {
+  if (browserProvider === "auto" || browserProvider === "yandex_maps") {
     tasks.push(searchYandexMapsCardsRu(queries, city, Math.ceil(targetLimit * 0.75)));
   }
-  if (provider === "auto" || provider === "twogis") {
+  if (browserProvider === "auto" || browserProvider === "twogis") {
     tasks.push(fetchLiveFromNominatim(queries, city, Math.ceil(targetLimit * 0.6)));
   }
-  if (provider === "auto" || provider === "hh") {
+  if (browserProvider === "auto" || browserProvider === "hh") {
     tasks.push(fetchLiveFromHeadHunter(queries, city, Math.ceil(targetLimit * 0.6)));
   }
 
@@ -1359,6 +1361,7 @@ async function loadCompanies() {
     aggregators_ru: "Агрегаторы (Zoon/Flamp/2ГИС)",
     tenchat: "TenChat",
     perplexity: "AI-поиск (Perplexity)",
+    firecrawl: "Firecrawl AI-поиск",
     import_file: "Импорт файла",
   };
 

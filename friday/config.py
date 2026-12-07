@@ -163,6 +163,9 @@ class EnvConfig(BaseModel):
     yandex_xml_url: str = ""
     yandex_maps_api_key: str = ""
     twogis_api_key: str = ""
+    firecrawl_api_key: str = ""
+    firecrawl_api_url: str = ""
+    firecrawl_mode: str = "auto"
 
     def effective_llm_key(self) -> str:
         return (
@@ -299,4 +302,7 @@ def load_env(env_path: str | Path | None = None) -> EnvConfig:
         yandex_xml_url=os.getenv("YANDEX_XML_URL", "").strip(),
         yandex_maps_api_key=os.getenv("YANDEX_MAPS_API_KEY", "").strip(),
         twogis_api_key=os.getenv("TWOGIS_API_KEY", "").strip(),
+        firecrawl_api_key=os.getenv("FIRECRAWL_API_KEY", "").strip(),
+        firecrawl_api_url=os.getenv("FIRECRAWL_API_URL", "").strip(),
+        firecrawl_mode=os.getenv("FIRECRAWL_MODE", "auto").strip().lower() or "auto",
     )

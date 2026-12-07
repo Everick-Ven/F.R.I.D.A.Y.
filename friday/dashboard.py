@@ -48,6 +48,7 @@ from friday.config import (
     save_local_config,
 )
 from friday.export import export_drafts_csv, export_drafts_markdown
+from friday.firecrawl_client import FIRECRAWL_DEFAULT_BASE_URL, firecrawl_settings
 from friday.gate import validate_draft
 from friday.humanize import acceptable_rewrite, build_humanizer_prompt, humanizer_enabled
 from friday.jobs import JobManager, JobRecord
@@ -307,12 +308,19 @@ def create_app(db_path: str | None = None) -> FastAPI:
         prod_skill = SKILLS_DIR / "product_knowledge.md"
         comp_skill = SKILLS_DIR / "competitive_intel.md"
         brain_info = await Brain(state=state, config=cfg).inspect_status()
+        _fc_base, _fc_key, fc_mode = firecrawl_settings()
         return {
             "summary": summary,
             "cities": cities,
             "niche_configured": is_niche_configured(cfg),
             "config": cfg.model_dump(),
             "brain": brain_info,
+            "firecrawl": {
+                "enabled": fc_mode != "off",
+                "mode": fc_mode,
+                "has_key": bool(_fc_key),
+                "self_hosted": _fc_base != FIRECRAWL_DEFAULT_BASE_URL,
+            },
             "active_jobs": jobs.active_jobs(),
             "skills": {
                 "product_knowledge_md": prod_skill.read_text(encoding="utf-8") if prod_skill.exists() else "",

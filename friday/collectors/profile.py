@@ -19,6 +19,9 @@ from datetime import datetime, timezone
 from html import unescape
 from urllib.parse import urlparse
 
+import httpx
+
+from friday.firecrawl_client import FirecrawlPage, firecrawl_enabled, firecrawl_prefers_first, scrape_page
 from friday.models.company import Company
 from friday.public_http import PublicHttpError, SafePublicHttpClient
 from friday.state import StateManager
@@ -658,42 +661,60 @@ async def profile_single_company(
     https_url = f"https://{host}"
     http_url = f"http://{host}"
 
+    # Firecrawl (v2 API): JS-рендеринг и чистый HTML для сайтов, которые прямой запрос не осилил.
+    # auto: прямой запрос первым, Firecrawl как усиление; always: Firecrawl первым; off: не используем.
+    resp: FirecrawlPage | httpx.Response | None = None
+    via_firecrawl = False
+    elapsed_ms = 0.0
     had_https_redirect = True
-    try:
-        http_resp = await client.get(http_url)
-        had_https_redirect = str(http_resp.url).startswith("https://")
-    except PublicHttpError:
-        pass
 
-    start = asyncio.get_running_loop().time()
-    try:
-        resp = await client.get(https_url)
-    except PublicHttpError as https_err:
-        err_str = str(https_err).lower()
-        if "ssl" in err_str or "certificate" in err_str or "tls" in err_str:
-            await state.record_observation(
-                signal_code="SSL_ISSUE",
-                company_id=company.id,
-                collector="profile",
-                value_text=f"Ошибка SSL/HTTPS: {str(https_err)[:140]}",
-                evidence_url=https_url,
-                run_id=run_id,
-            )
-            try:
-                resp = await client.get(http_url)
-                had_https_redirect = False
-            except PublicHttpError as http_err:
+    if firecrawl_prefers_first():
+        fc_page = await scrape_page(https_url)
+        if fc_page and fc_page.status_code < 400:
+            resp = fc_page
+            via_firecrawl = True
+            had_https_redirect = fc_page.url.startswith("https://")
+
+    if resp is None:
+        try:
+            http_resp = await client.get(http_url)
+            had_https_redirect = str(http_resp.url).startswith("https://")
+        except PublicHttpError:
+            pass
+
+        start = asyncio.get_running_loop().time()
+        try:
+            resp = await client.get(https_url)
+            elapsed_ms = (asyncio.get_running_loop().time() - start) * 1000.0
+        except PublicHttpError as https_err:
+            err_str = str(https_err).lower()
+            if "ssl" in err_str or "certificate" in err_str or "tls" in err_str:
                 await state.record_observation(
-                    signal_code="SITE_UNREACHABLE",
+                    signal_code="SSL_ISSUE",
                     company_id=company.id,
                     collector="profile",
-                    value_text="Сайт недоступен по сети",
-                    evidence_url=http_url,
+                    value_text=f"Ошибка SSL/HTTPS: {str(https_err)[:140]}",
+                    evidence_url=https_url,
                     run_id=run_id,
                 )
-                await state.mark_profile_checked(company.id)
-                return {"company_id": company.id, "ok": False, "reason": "unreachable"}
-        else:
+                try:
+                    resp = await client.get(http_url)
+                    had_https_redirect = False
+                    elapsed_ms = (asyncio.get_running_loop().time() - start) * 1000.0
+                except PublicHttpError:
+                    resp = None
+            else:
+                resp = None
+
+        if resp is None:
+            # Прямой запрос не прошёл: пробуем Firecrawl (обход блокировок ботов и JS-пустышек)
+            fc_page = await scrape_page(https_url)
+            if fc_page and fc_page.status_code < 400:
+                resp = fc_page
+                via_firecrawl = True
+                had_https_redirect = fc_page.url.startswith("https://")
+
+        if resp is None:
             await state.record_observation(
                 signal_code="SITE_UNREACHABLE",
                 company_id=company.id,
@@ -705,21 +726,33 @@ async def profile_single_company(
             await state.mark_profile_checked(company.id)
             return {"company_id": company.id, "ok": False, "reason": "unreachable"}
 
-    elapsed_ms = (asyncio.get_running_loop().time() - start) * 1000.0
-    if resp.status_code >= 400:
-        await state.record_observation(
-            signal_code="SITE_UNREACHABLE",
-            company_id=company.id,
-            collector="profile",
-            value_num=float(resp.status_code),
-            value_text=f"HTTP статус {resp.status_code}",
-            evidence_url=str(resp.url),
-            run_id=run_id,
-        )
-        await state.mark_profile_checked(company.id)
-        return {"company_id": company.id, "ok": False, "reason": f"http_{resp.status_code}"}
+        if resp.status_code >= 400:
+            fc_page = await scrape_page(https_url)
+            if fc_page and fc_page.status_code < 400:
+                resp = fc_page
+                via_firecrawl = True
+            else:
+                await state.record_observation(
+                    signal_code="SITE_UNREACHABLE",
+                    company_id=company.id,
+                    collector="profile",
+                    value_num=float(resp.status_code),
+                    value_text=f"HTTP статус {resp.status_code}",
+                    evidence_url=str(resp.url),
+                    run_id=run_id,
+                )
+                await state.mark_profile_checked(company.id)
+                return {"company_id": company.id, "ok": False, "reason": f"http_{resp.status_code}"}
 
     html = resp.text[:350_000]
+
+    # JS-пустышка (SPA без текста в статики): досматриваем через Firecrawl
+    if not via_firecrawl and firecrawl_enabled() and len(html) < 2500:
+        fc_page = await scrape_page(https_url)
+        if fc_page and fc_page.status_code < 400 and len(fc_page.text) > len(html):
+            resp = fc_page
+            via_firecrawl = True
+            html = fc_page.text[:350_000]
     try:
         resp_headers = dict(resp.headers)
     except Exception:
